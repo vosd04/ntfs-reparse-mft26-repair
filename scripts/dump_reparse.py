@@ -1,7 +1,7 @@
 import ctypes, ctypes.wintypes as wt, struct, os, sys, traceback, binascii, json
 
 ap = argparse.ArgumentParser(description="Read-only NTFS raw dump of MFT 26 ($Extend/$Reparse) and its extension records. Run as Administrator.")
-ap.add_argument("--volume", default=r"\\.\F:", help="raw volume path, e.g. \\.\F:")
+ap.add_argument("--volume", default=r"\\.\F:", help=r"raw volume path, e.g. \\.\F:")
 ap.add_argument("--out", default="ntfs-dump", help="output directory")
 args = ap.parse_args()
 VOL = args.volume
