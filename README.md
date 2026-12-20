@@ -1,5 +1,7 @@
 # NTFS `$Extend\$Reparse`（MFT 26）重复 extent 修复案例
 
+[中文](#这是什么) | [English](#english-version) · [English case study](docs/CASE_STUDY_EN.md) · [中文案例报告](docs/CASE_STUDY_CN.md)
+
 > **English keywords for search:** NTFS Event ID 55, MFT record 0x100000000001a, MFT 26, `$Extend\$Reparse`, `$Reparse:$R`, `$INDEX_ALLOCATION:$R`, `$BITMAP:$R`, duplicate VCN 0 extents, `$ATTRIBUTE_LIST`, chkdsk Stage 2, `An unspecified error occurred (696e647863686b2e 760)`, exit code 3, `fsutil reparsepoint delete` Error 1392, Windows 11, Linux ntfs3, Steam/Proton on NTFS.
 
 ## 这是什么
@@ -302,6 +304,203 @@ chkdsk F: /f /x
 - ntfs-3g / ntfsprogs 源码与文档: https://github.com/tuxera/ntfs-3g
 - Linux kernel ntfs3 2026-11-25 patch “fs/ntfs3: drop the mapping pairs when a file loses all its clusters”: https://patchew.org/linux/20261125-ntfs3-03-v1@snowrabbit.org/
 - 其他实验项目（未作为本案例修复工具，仅供了解）: https://github.com/h5rdly/checkdisk , https://github.com/Adiker/ntfs-reparse-repair
+
+---
+
+# English version
+
+## What this repository is
+
+This is a **single-case reference record** of repairing one real 1 TB NVMe NTFS data volume whose `$Extend\$Reparse` view index (MFT record 26) had duplicate extents. Windows repeatedly logged Ntfs Event ID 55; `chkdsk /f`, `chkdsk /f /r`, WinRE and boot-time autochk all failed with `An unspecified error occurred (696e647863686b2e 760)` and exit code 3. The volume was fixed by editing only the 1024-byte MFT record 26 and two bytes in the volume `$Bitmap`, keeping the real external index intact, and then letting Windows `chkdsk` finish normally.
+
+The scripts here are **example/reference tools from this repair**, not a universal NTFS repair product and not an official Microsoft/vendor solution. Other disks showing Event ID 55 or the same MFT reference may have a completely different failure mode. **Always back up, diagnose read-only, and validate on an image or test disk before touching the original volume. Use at your own risk; the author is not responsible for data loss.**
+
+## 1. Symptoms
+
+- Ntfs **Event ID 55** on every mount:
+
+  ```text
+  A corruption was discovered in the file system structure on volume F:.
+  The master file table (MFT) contains a corrupted file record.
+  The file reference number is 0x100000000001a. The file name is "<unable to determine file name>".
+  ```
+
+- `Microsoft-Windows-Ntfs` Event ID 98: the volume needs to be taken offline for a full chkdsk; later it also requested an online scan.
+- `fsutil dirty query F:` says the volume is corrupted; `fsutil repair state F:` is `0x11` (Full Chkdsk Needed), or `0x15` (online scan + full chkdsk) after running `ntfsfix` without `--clear-dirty`.
+- `chkdsk F: /f /x` and `chkdsk F: /f /r /x` both abort in Stage 2:
+
+  ```text
+  Stage 1: Examining basic file system structure ...
+    1605120 file records processed.
+    0 bad file records processed.
+  Stage 2: Examining file name linkage ...
+  An unspecified error occurred (696e647863686b2e 760)
+  ```
+
+  Exit code 3. WinRE and boot-time chkdsk did not fix it either.
+- Symbolic links (mostly leftovers created by Linux Steam/Proton on NTFS) could not be deleted: `fsutil reparsepoint delete` returned **Error 1392: The file or directory is corrupted and unreadable**. `del` / `Remove-Item` returned success but the entries remained.
+- Ordinary files were still readable. CrystalDiskInfo reported a healthy SSD: **Media and Data Integrity Errors = 0**, Available Spare = 100%, Percentage Used = 10%.
+- `696e647863686b2e` decodes in ASCII to `indxchk.`, the internal chkdsk index-check module; `760` is an internal location/error code with no public Microsoft documentation.
+
+## 2. Root cause found by read-only raw dump
+
+`0x100000000001a` = MFT record number `0x1a` (26) + sequence number `1`. Record 26 is `$Extend\$Reparse`, the volume-wide index of reparse points (symbolic links, junctions, etc.).
+
+### Base MFT record 26
+
+- `seq=1`, `flags=0xd` (in use + view index), `base_ref=0`, `bytes_in_use=768`, `next_attr_id=7`, USA fixup valid (original USN `0x0520`).
+- Attributes: `$STANDARD_INFORMATION` id0; resident `$ATTRIBUTE_LIST` id6 (224 bytes, 7 entries); `$FILE_NAME` id1 (`$Reparse`, parent record 11); resident `$INDEX_ROOT:$R` id5 (96 bytes, two child-node entries pointing to **VCN 102** and **VCN 9**); nonresident `$INDEX_ALLOCATION:$R` id3 (`start_vcn=0`, `last_vcn=3`, 16,384 bytes = 4 clusters, run VCN0 len4 -> LCN 5597–5600); resident `$BITMAP:$R` id4 (8 bytes, all zero).
+- Those 4 INDX blocks pass USA fixup but contain only END entries — **the base record's allocation is completely empty**.
+
+### External extension MFT record 892849
+
+- `seq=4`, `flags=0x1` (in use), `base_ref=0x100000000001a`, extension of MFT 26.
+- Attributes: nonresident `$INDEX_ALLOCATION:$R` id0 (`start_vcn=0`, `last_vcn=107`, 442,368 bytes = 108 clusters, fragmented runlist of 95 runs); resident `$BITMAP:$R` id1 (16 bytes: `ff ff ff ff ff ff ff ff ff ff ff ff ff 0d 00 00`; bits 0–104, 106, 107 set; VCN 105 is an allocated-but-unused empty block and its bit is correctly 0).
+- All 108 INDX blocks pass USA fixup. VCN 9 and 102 are internal nodes; there are 105 leaf blocks containing **5,757 unique normal index entries**, all keys tagged `0xA000000C` (`IO_REPARSE_TAG_SYMLINK`). The tree is fully self-consistent.
+
+### The `$ATTRIBUTE_LIST` (the defect)
+
+```text
+0x10 $STANDARD_INFORMATION  start_vcn=0  base=26 seq1      id=0
+0x30 $FILE_NAME             start_vcn=0  base=26 seq1      id=1
+0x90 $INDEX_ROOT:$R         start_vcn=0  base=26 seq1      id=5
+0xA0 $INDEX_ALLOCATION:$R   start_vcn=0  base=892849 seq4  id=0   <- real 108-cluster index
+0xA0 $INDEX_ALLOCATION:$R   start_vcn=0  base=26 seq1      id=3   <- duplicate empty 4-cluster extent
+0xB0 $BITMAP:$R             start_vcn=0  base=892849 seq4  id=1   <- real bitmap (mostly FF)
+0xB0 $BITMAP:$R             start_vcn=0  base=26 seq1      id=4   <- duplicate all-zero bitmap
+```
+
+Two `$INDEX_ALLOCATION:$R` extents both start at VCN 0 with overlapping VCN ranges (0–3 vs 0–107), which is impossible for a valid attribute. The real index lives in external record 892849 (its child VCNs 102 and 9 only exist in the 108-cluster allocation); the base record's 4-cluster allocation and zero bitmap are bogus duplicates.
+
+**Likely trigger (inference, not proof):** this disk had been used by CachyOS Linux (ntfs3) and Linux Steam/Proton had created thousands of symlinks in an NTFS Steam library just before the corruption was detected. ntfs3 has known symlink/attribute-list/truncation issues (including a Nov 2026 patch where stale mapping pairs after truncation made Windows chkdsk report a corrupted file record). Windows Fast Startup was confirmed disabled (hibernation off, no hiberfil.sys), so it is ruled out. The SSD reports 0 media errors. The exact corruption moment was not captured, so Linux/ntfs3 is a strong suspect, not a proven sole cause.
+
+## 3. Differential diagnosis: similar Event 55 cases are not all the same
+
+- **Structural layer (this case, and Alexey Sviridov's Sep 2026 case):** duplicate VCN 0 extents / duplicate bitmaps in `$ATTRIBUTE_LIST`; real index is in an extension record. chkdsk either crashes (this case, exit 3) or reports "no problems" while dirty repeats (Sviridov's case). Sviridov fixed his by first deleting all real reparse points, then `ntfstruncate` + custom `ntfs_attr_record_rm` utilities to strip `$Reparse` down to SI/FN/INDEX_ROOT. His disk had only a few junctions; this disk had 5,757 real entries, so the conservative fix preserved the external real index instead.
+- **Entry/validation layer (V2EX/Wuyou Jul 2026; Samsung T5/T9 Jul 2026):** a symlink entry written by a Mac/Linux NTFS driver has a nonstandard field. Older Windows tolerated it; after the Jul 2026 ntfs.sys update, stricter validation rejected the entry (Event 55 `:$R:$INDEX_ALLOCATION` or `:$R:$INDEX_ROOT`, dirty repeats, volume RAW, or Error 1392 on all symlink operations) while chkdsk reported no problem. V2EX reported it disappeared after the Aug 2026 update; Samsung user fixed it by deleting the offending symlink from an older Windows. **Windows updates do not fix real duplicate extents like this case.**
+- **Kaspersky 2020 case:** same MFT reference, no structural dump, cause unknown.
+
+Do not assume your disk has this defect from Event 55 alone. Dump and verify the attribute list, extension records, root child VCNs and bitmap first.
+
+## 4. Read-only diagnosis
+
+1. Back up important data to another healthy disk first.
+2. Check events/state (admin):
+   ```powershell
+   Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Ntfs'; Id=55} -MaxEvents 10 | Format-List TimeCreated,Message
+   fsutil dirty query F:
+   fsutil repair state F:
+   Get-Volume -DriveLetter F | Format-List FileSystem,HealthStatus,OperationalStatus
+   ```
+3. Dump raw metadata read-only (admin, Python 3.8+; the script only reads):
+   ```powershell
+   python .\scripts\dump_reparse.py --volume '\\.\F:' --out .\dump
+   ```
+   Inspect `dump/report.txt`: MFT 26 attributes, all `$ATTRIBUTE_LIST` entries, extension record attributes, `$INDEX_ROOT:$R` child VCNs, every `$INDEX_ALLOCATION:$R` block and `$BITMAP:$R` value.
+4. This repair applies only when: the base record's `$ATTRIBUTE_LIST` lists two `$INDEX_ALLOCATION:$R` extents both starting VCN 0 (one in base, one in an extension record) and two `$BITMAP:$R` (one zero in base, one real in extension); the root's child VCNs fall only inside the external allocation; external blocks contain real entries and valid fixups. If not, stop.
+
+## 5. Repair used in this case (conservative)
+
+**Keep the real external index; remove the duplicate empty attributes from base MFT 26; free the empty clusters; let Windows chkdsk finalize.**
+
+### 5.1 MFT record 26 (1024 bytes, absolute disk offset `0x7E4053B800`)
+
+Original layout (record-relative offsets):
+
+| Offset | Original content | After repair |
+|---|---|---|
+| `0x38` | `$STANDARD_INFORMATION`, len `0x60`, id0 | unchanged in place |
+| `0x98` | `$ATTRIBUTE_LIST`, len `0xF8`, value_len `0xE0`, id6 | len -> `0xB8`, value_len -> `0xA0`; keep 5 of 7 entries (drop base=26 id3 `$INDEX_ALLOCATION:$R` and base=26 id4 `$BITMAP:$R`) |
+| `0x190` | `$FILE_NAME`, len `0x70`, id1 | moved verbatim to `0x150` |
+| `0x200` | `$INDEX_ROOT:$R`, len `0x80`, id5 | moved verbatim to `0x1C0` |
+| `0x280` | base `$INDEX_ALLOCATION:$R`, len `0x50`, id3 (nonresident, run LCN 5597 len 4) | deleted |
+| `0x2D0` | base `$BITMAP:$R`, len `0x28`, id4, 8 zero bytes | deleted |
+| `0x2F8` | END marker (8 bytes) | moved to `0x240` |
+| `0x248..0x3FF` | old attribute data | zeroed |
+
+- New layout: SI@0x38 len0x60; ATTR_LIST@0x98 len0xB8; FILE_NAME@0x150 len0x70; INDEX_ROOT:$R@0x1C0 len0x80; END@0x240; `bytes_in_use=0x248`.
+- Unchanged: `bytes_allocated=0x400`, `attrs_offset=0x38`, `flags=0xD`, `sequence=1`, `link_count=1`, `base_ref=0`, `record_number=26`, `next_attr_id=7`, LSN `0x040045d9`; attr ids 0/1/5/6 unchanged.
+- USA fixup: USN `0x0520` -> `0x0521`; update USA array at `0x30` and sector trailers at `0x1FE`/`0x3FE` (`21 05`). Build on the unprotected logical record, then re-protect.
+- Original record SHA256: `1b90b3a8de44bc0d6e8d354f6927e8617cd0e9a67f1aaf6fa93dd81defc76e32`
+- Patched record SHA256: `c83a52afd2fa1d44d0ca4e4a52d586c455f251887661d10f6603c53bdace9850`
+- Byte diff shows 275 differing positions, mostly because FILE_NAME/INDEX_ROOT moved and tail was zeroed; semantic edits are the table above.
+
+### 5.2 Volume `$Bitmap`: free 4 clusters
+
+In this case `$Bitmap` (MFT 6) VCN0 is at LCN 3 (absolute disk offset `0x103000`). Logical offsets `0x2BB`/`0x2BC` = absolute disk offsets `0x1032BB`/`0x1032BC`:
+
+| Location | Old | New | Effect |
+|---|---|---|---|
+| `$Bitmap` offset `0x2BB` | `0xFF` | `0x1F` | clear bits 5–7 -> free LCN 5597–5599 |
+| `$Bitmap` offset `0x2BC` | `0xE1` | `0xE0` | clear bit 0 -> free LCN 5600 |
+
+Re-read current bytes before writing and clear only these bits. Free space increases by 16,384 bytes.
+
+**Do not blindly run `ntfstruncate -f ... 26 0xa0 '$R' 0`:** with an `$ATTRIBUTE_LIST`, it resolves the logical attribute and can truncate the real external 108-cluster allocation. Sviridov could use it only after deleting all real reparse points and intending to empty the index. This repair preserves the real index instead.
+
+## 6. Validation on a dynamic VHD test disk before touching the real volume
+
+- Created a dynamic VHD on the desktop NVMe SSD, created an MBR partition, changed partition type `0x06` -> `0x07` (otherwise Windows does not mount NTFS), copied F:'s system metadata plus **all nonresident `$INDEX_ALLOCATION` runs (user directory `$I30` indexes)** — 1.94 GiB total.
+- First clone omitted user directory indexes: chkdsk saw thousands of "lost" directory entries and crawled reconnecting orphans. After adding all 25,523 nonresident `$INDEX_ALLOCATION` attributes (~325 MB, 79,254 clusters), the clone was representative enough.
+- Applied the same MFT26 + `$Bitmap` patch to the offline VHD, brought it online, ran `chkdsk H: /f /x`: exit code 1, **12.27 seconds**, H: became `Healthy / OK`, dirty cleared, `repair state 0x00`, no new Ntfs 55.
+- Only after this test was the patch applied to the real F: disk offline.
+
+## 7. Result on the real volume
+
+- Offline patch: verified disk model/capacity, original MFT26 SHA256 and bitmap bytes; backed up originals; wrote patched MFT26 (readback SHA `c83a52af…`) and bitmap cluster (readback `0x1F/0xE0`); brought disk online. F: free space increased by 16,384 bytes; volume still showed `Full Repair Needed` because dirty flag remained (expected).
+- `chkdsk F: /f /x`: exit code **1**, total **30.40 seconds**, bad sectors **0 KB**, final message "Windows has corrected the file system. No further action is required." It also removed 1,194 stale entries from the `$R` index of MFT 26, removed 5 invalid `$I30` entries (`c:`, `s:`, `z:`) in two directories, corrected the MFT BITMAP attribute and volume bitmap, and reported 5 unindexed files moved to `\found.000` (the directory ended up empty).
+- After repair: `Get-Volume F` -> **Healthy / OK** (~466 GiB free); `fsutil dirty query F:` -> not dirty; `fsutil repair state F:` -> `0x00 - Clean`; no new Ntfs 55; previously undeletable SteamLibrary symlinks deleted normally; all user files checked were intact.
+
+## 8. Example scripts (reference only)
+
+| Script | Purpose |
+|---|---|
+| `scripts/dump_reparse.py` | Read-only raw dump of boot sector, MFT 26, attribute list, extension records, reparse index blocks, bitmaps; saves raw bins and report |
+| `scripts/build_patched_mft26.py` | Pure file tool: reads raw `mft_26_raw.bin`, validates exact duplicate-extent pattern, builds patched 1024-byte record, self-checks |
+| `scripts/apply_patch_offline.py` | Windows-only: applies pre-built MFT26 patch + `$Bitmap` byte edits to an **offline** `\\.\PhysicalDriveN`; verifies original SHA/bytes, saves backups, readback verifies; supports `--dry-run` |
+| `scripts/verify_volume.ps1` | Read-only post-repair checks: volume health, dirty bit, repair state, recent Ntfs 55 |
+
+Case-specific example commands (disk number/LCNs/hashes are from THIS case — never copy to another disk without your own dump):
+
+```powershell
+python .\scripts\dump_reparse.py --volume '\\.\F:' --out .\dump
+python .\scripts\build_patched_mft26.py --input .\dump\mft_26_raw.bin --output .\out\mft_26_patched.bin --report .\out\build_report.txt
+Set-Disk -Number 4 -IsOffline $true
+python .\scripts\apply_patch_offline.py --physical-drive 4 --partition-offset 0x100000 --mft-lcn 132383797 --cluster-size 4096 --record-number 26 --patched-mft26 .\out\mft_26_patched.bin --expect-orig-mft26-sha256 1b90b3a8de44bc0d6e8d354f6927e8617cd0e9a67f1aaf6fa93dd81defc76e32 --bitmap-edit 3:0x2BB:0xFF:0x1F --bitmap-edit 3:0x2BC:0xE1:0xE0 --backup-dir .\backup_before_patch --dry-run
+# remove --dry-run after verifying; then:
+Set-Disk -Number 4 -IsOffline $false
+chkdsk F: /f /x
+.\scripts\verify_volume.ps1 -DriveLetter F
+```
+
+## 9. Don't do this
+
+- Don't write raw sectors without backup or while the volume is mounted.
+- Don't run `ntfstruncate`/generic "rebuild MFT" tools without verifying the real index location.
+- Don't hide the dirty bit with `ntfsfix --clear-dirty` or force mounts.
+- Don't write to a Windows-dirty NTFS volume from Linux ntfs3/ntfs-3g.
+- Don't expect Windows updates or an older Windows build to repair real duplicate extents.
+- Don't restore a metadata-only image over the original volume as if it were a full backup.
+
+## 10. Prevention
+
+- Keep Linux Steam/Proton libraries on ext4/btrfs; avoid massive symlink writes from Linux to Windows NTFS.
+- If sharing NTFS, mount read-only when possible; `sync` and cleanly `umount` before reboot; avoid hard power-offs.
+- Keep Windows Fast Startup/hibernation off for dual-boot NTFS (already off in this case); back up important projects regularly; monitor SMART media errors, available spare and unsafe shutdown count.
+
+## 11. References
+
+Same as the Chinese section above (Sviridov case, V2EX, Samsung community, ntfs-3g, ntfs3 patch, checkdisk, Adiker/ntfs-reparse-repair).
+
+---
+
+## 搜索关键词 / Search keywords
+
+**中文：** NTFS 损坏, MFT 损坏, MFT 26, `$Extend\$Reparse`, `$Reparse:$R`, `$INDEX_ALLOCATION:$R`, `$BITMAP:$R`, `$ATTRIBUTE_LIST`, 重复 extent, 重复 VCN 0, 扩展记录, Event ID 55, Ntfs 55, 0x100000000001a, 文件参考编号 0x100000000001a, chkdsk 阶段 2, 阶段 2 检查文件名链接, 出现未指定的错误, 696e647863686b2e, 696e647863686b2e 760, indxchk, chkdsk 退出码 3, chkdsk /f 无法修复, chkdsk /r 失败, fsutil dirty query 已损坏, fsutil repair state 0x11, fsutil repair state 0x15, fsutil reparsepoint delete 错误 1392, 文件或目录损坏且无法读取, 符号链接 无法删除, 重解析点 无法删除, 双系统 NTFS 损坏, Linux 写 NTFS 损坏, CachyOS ntfs3, Steam Proton NTFS 符号链接, 修复 MFT 26, 重建 Reparse 索引, 删除重复属性, 不格式化修复 NTFS, Windows 11 NTFS 修复, 数据恢复, 文件系统修复.
+
+**English:** NTFS corruption, MFT corruption, MFT record 26, `$Extend\$Reparse`, `$Reparse:$R`, `$INDEX_ALLOCATION:$R`, `$BITMAP:$R`, `$ATTRIBUTE_LIST`, duplicate extents, duplicate VCN 0, extension record, Event ID 55, Ntfs Event 55, 0x100000000001a, file reference number 0x100000000001a, chkdsk Stage 2, Examining file name linkage, An unspecified error occurred, 696e647863686b2e, 696e647863686b2e 760, indxchk, chkdsk exit code 3, chkdsk /f cannot repair, chkdsk /r fails, fsutil dirty query corrupted, fsutil repair state 0x11, fsutil repair state 0x15, fsutil reparsepoint delete Error 1392, The file or directory is corrupted and unreadable, cannot delete symbolic link, cannot delete reparse point, dual boot NTFS corruption, Linux wrote NTFS corruption, CachyOS ntfs3, Steam Proton NTFS symlink, repair MFT 26, rebuild Reparse index, remove duplicate attributes, repair NTFS without formatting, Windows 11 NTFS repair, data recovery, filesystem repair, `chkdsk 696e647863686b2e 760`, `$Reparse` duplicate extent, `MFT 0x100000000001a`.
+
+---
 
 ## License
 

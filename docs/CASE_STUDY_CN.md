@@ -246,3 +246,11 @@ chkdsk F: /f /x
 ---
 
 *本报告仅记录本机这一块盘的个例修复过程，供遇到类似现象的人参考；不构成对其他硬盘的修复保证。*
+
+---
+
+## 搜索关键词 / Search keywords
+
+**中文：** NTFS 损坏, MFT 损坏, MFT 26, `$Extend\$Reparse`, `$Reparse:$R`, `$INDEX_ALLOCATION:$R`, `$BITMAP:$R`, `$ATTRIBUTE_LIST`, 重复 extent, 重复 VCN 0, 扩展记录, Event ID 55, Ntfs 55, 0x100000000001a, 文件参考编号 0x100000000001a, chkdsk 阶段 2, 阶段 2 检查文件名链接, 出现未指定的错误, 696e647863686b2e, 696e647863686b2e 760, indxchk, chkdsk 退出码 3, chkdsk /f 无法修复, chkdsk /r 失败, fsutil dirty query 已损坏, fsutil repair state 0x11, fsutil repair state 0x15, fsutil reparsepoint delete 错误 1392, 文件或目录损坏且无法读取, 符号链接 无法删除, 重解析点 无法删除, 双系统 NTFS 损坏, Linux 写 NTFS 损坏, CachyOS ntfs3, Steam Proton NTFS 符号链接, 修复 MFT 26, 重建 Reparse 索引, 删除重复属性, 不格式化修复 NTFS, Windows 11 NTFS 修复, 数据恢复, 文件系统修复.
+
+**English:** NTFS corruption, MFT corruption, MFT record 26, `$Extend\$Reparse`, `$Reparse:$R`, `$INDEX_ALLOCATION:$R`, `$BITMAP:$R`, `$ATTRIBUTE_LIST`, duplicate extents, duplicate VCN 0, extension record, Event ID 55, Ntfs Event 55, 0x100000000001a, file reference number 0x100000000001a, chkdsk Stage 2, Examining file name linkage, An unspecified error occurred, 696e647863686b2e, 696e647863686b2e 760, indxchk, chkdsk exit code 3, chkdsk /f cannot repair, chkdsk /r fails, fsutil dirty query corrupted, fsutil repair state 0x11, fsutil repair state 0x15, fsutil reparsepoint delete Error 1392, The file or directory is corrupted and unreadable, cannot delete symbolic link, cannot delete reparse point, dual boot NTFS corruption, Linux wrote NTFS corruption, CachyOS ntfs3, Steam Proton NTFS symlink, repair MFT 26, rebuild Reparse index, remove duplicate attributes, repair NTFS without formatting, Windows 11 NTFS repair, data recovery, filesystem repair, `chkdsk 696e647863686b2e 760`, `$Reparse` duplicate extent, `MFT 0x100000000001a`.
